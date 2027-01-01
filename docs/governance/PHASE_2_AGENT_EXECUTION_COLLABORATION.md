@@ -79,11 +79,11 @@ The default mock workflow is:
 
 ## 6. Verification results
 
-Executed locally on 2027-01-01 from `backend/` (post-G2 remediation):
+Executed locally on 2027-01-02 from `backend/` after the Member 2 ValueError disclosure finding was remediated:
 
 - `ruff check app scripts tests` — passed (`All checks passed!`).
 - `ruff format --check app scripts tests` — passed (`38 files already formatted`).
-- `python -m pytest -q` — **83 passed**.
+- `python -m pytest -q` — **85 passed** after the Member 2 ValueError disclosure regression coverage was added.
 - `pip check` — `No broken requirements found.`
 - Default CLI smoke test — exit code 0; three tasks executed and transitioned to `COMPLETED`, three QA approvals, zero revisions, 24 structured messages, 17 operational events; final status `COMPLETED`, `current_stage: WORKFLOW_COMPLETED`.
 - Phase 1 regression CLI (`--plan-only`) — exit code 0; `workflow_status: RUNNING`, `current_stage: READY_FOR_EXECUTION`, `execution_scope: PLANNING_AND_ASSIGNMENT_ONLY`, `task_001: ASSIGNED`, `task_002`/`task_003: BACKLOG`.
@@ -138,6 +138,18 @@ Member 2's `G2 review — Member 2 — Backend and Infrastructure` findings (A�
 3. **Workflow event wire envelope (`G0-06`):** Confirm `id` + `type` vs `event_id` + `event_type`, presence of `execution_id`/`schema_version` on SSE wire, and granular QA/task event names (`qa.review_completed` vs `qa.review_approved`/`qa.approved`).
 4. **Task & agent semantic slug vs SQL UUID mapping (`G0-02`):** Confirm `task_key` / `agent_key` correlation columns in Member 2's persistence adapter.
 
+## 9.1 Independent Member 2 review (2027-01-02)
+
+Member 2 reviewed PR #2 at pinned head `67aed306de11f75342ff7d227c9b14b3b21f6418`. The standalone report `G2-Member-2-PR2.md` was supplied separately in the review exchange and is not a repository artifact. Member 2 independently ran the mock branch checks twice: **83 tests passed on each run**, with Ruff lint/format and `pip check` passing. The review scope did not include a combined FastAPI dependency test, live provider, PostgreSQL saver, or production write.
+
+**Member 2 assessment:** the graph factory/provider injection, state/identity boundary and P2 in-memory checkpoint seam are accepted as feasible. FastAPI can invoke `graph.ainvoke` or `graph.astream` using backend-supplied trusted context and the supplied thread ID; routing, QA, retries and revisions remain inside Member 1's graph. Member 2's runtime adapter feasibility verdict is **PASS**. Overall G2 remains open.
+
+**Finding remediated by Member 1:** `sanitize_exception_summary()` previously included arbitrary `ValueError` text. It now uses allowlisted operation labels and fixed public summaries; arbitrary exception/provider text is not interpolated. Regression coverage raises a synthetic `ValueError` from a specialist provider and checks that the marker does not appear in `error_context`, agent messages or workflow events. The new local suite result is **85 passed**.
+
+**Replay clarification:** event-ID uniqueness deduplicates repeated delivery of the same envelope, not the re-execution of an uncheckpointed node that emits a new ID. The event contract now records this limit and assigns durable production replay identity/ordering to Member 2's persistence/checkpoint boundary.
+
+**Member 2 proposals for cross-member confirmation:** adopt the 10-state task lifecycle; priorities `LOW`, `MEDIUM`, `HIGH`, `URGENT`; external event envelope `id` + `type` with the listed context/sequence/schema fields; and semantic task/agent keys internally mapped to database UUIDs through `task_key` and `agent_key`. These are recorded as proposals only until Members 1, 3 and 4 confirm the client-facing contract.
+
 ## 10. G2 review and sign-off
 
 - [x] At least two specialist nodes with distinct role prompts and task-scoped context.
@@ -147,9 +159,9 @@ Member 2's `G2 review — Member 2 — Backend and Infrastructure` findings (A�
 - [x] Three-revision enforcement and escalation.
 - [x] Provider timeout/retry/call-budget, planning failure, and sanitized error handling.
 - [x] Direct graph invocation, separate QA provider injection, and `InMemorySaver` checkpoint isolation tests.
-- [x] End-to-end local mock demonstration and 83 automated tests.
-- [ ] Member 2 signs off on the runtime integration boundary and adapter contracts.
-- [ ] Members 3 and 4 review the task, assignment, message, priority, and event data shapes for their consumers.
-- [ ] Team agreement recorded for `DECISION REQUIRED` items and explicit G2 gate Pass issued.
+- [x] End-to-end local mock demonstration and 85 automated tests after the ValueError disclosure regression tests were added.
+- [x] Member 2 independently passed the P2 runtime integration feasibility boundary at PR head `67aed30`; the arbitrary-`ValueError` disclosure finding has been remediated with regression coverage. Final G2 acceptance remains pending Member 2 confirmation of the follow-up commit and contract decisions.
+- [ ] Members 3 and 4 review and confirm the task, assignment, message, priority, event and identity data shapes for their consumers.
+- [ ] Team agreement recorded for the proposed 10-state lifecycle, priority enum, external event envelope and semantic-key/UUID mapping; explicit G2 gate Pass issued.
 
-**Current decision: P2 is In Review.** Local remediation and all 83 local automated checks pass. Cross-member G2 review, `DECISION REQUIRED` team alignments, and explicit G2 sign-off remain open. Do not advance to P3 until G2 is explicitly passed.
+**Current decision: P2 is In Review.** Local remediation and all 85 local automated tests pass. Cross-member G2 review, `DECISION REQUIRED` team alignments, and explicit G2 sign-off remain open. Do not advance to P3 until G2 is explicitly passed.

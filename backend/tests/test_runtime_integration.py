@@ -261,6 +261,47 @@ async def test_sensitive_exception_details_are_scrubbed_from_error_context_and_m
 
 
 @pytest.mark.asyncio
+async def test_value_error_provider_details_never_reach_public_error_channels() -> None:
+    marker = "DO_NOT_LEAK_VALUE_ERROR_PAYLOAD_7F3A"
+
+    class LeakyValueErrorProvider(MockSpecialistRuntimeProvider):
+        async def execute_task(self, **kwargs):
+            raise ValueError(f"credential={marker}; raw provider response contained private data")
+
+    state = build_initial_state(organization_id=uuid4(), objective=OBJECTIVE)
+    result = await create_enterprise_graph(specialist_provider=LeakyValueErrorProvider()).ainvoke(
+        state
+    )
+
+    assert result["workflow_status"] == "ESCALATED"
+    assert result["error_context"]["code"] == "SPECIALIST_PROVIDER_FAILED"
+    assert "rejected an invalid value" in result["error_context"]["summary"]
+
+    public_error_channels = {
+        "error_context": result.get("error_context"),
+        "messages": result.get("messages", []),
+        "workflow_events": result.get("workflow_events", []),
+    }
+    serialized_public_channels = json.dumps(public_error_channels, sort_keys=True)
+    assert marker not in serialized_public_channels
+    assert "credential=" not in serialized_public_channels
+    assert "raw provider response" not in serialized_public_channels
+
+
+def test_exception_summary_uses_allowlisted_operation_and_generic_value_error_text() -> None:
+    from app.orchestration.events import sanitize_exception_summary
+
+    marker = "UNTRUSTED_OPERATION_AND_EXCEPTION_TEXT"
+    summary = sanitize_exception_summary(
+        ValueError(marker),
+        operation=marker,
+    )
+
+    assert summary == "Workflow operation rejected an invalid value."
+    assert marker not in summary
+
+
+@pytest.mark.asyncio
 async def test_state_dependency_mechanism_controls_downstream_context_without_join_table() -> None:
     captured_contexts: dict[str, dict] = {}
 

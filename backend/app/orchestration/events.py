@@ -11,6 +11,22 @@ _SECRET_PATTERN = re.compile(
     r"(?i)(bearer\s+[a-z0-9._\-]+|sk-[a-z0-9\-_]{6,}|aiza[0-9a-z\-_]{8,}|"
     r"ghp_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,})"
 )
+_SAFE_OPERATIONS = frozenset(
+    {
+        "Project Manager planning",
+        "QA compliance review",
+        "Specialist execution (research_analyst)",
+        "Specialist execution (legal_counsel)",
+        "Specialist execution (technical_writer)",
+        "Specialist execution (business_analyst)",
+    }
+)
+
+
+def _safe_operation_label(operation: str) -> str:
+    """Return a public operation label only when it is a known internal value."""
+
+    return operation if operation in _SAFE_OPERATIONS else "Workflow operation"
 
 
 def scrub_sensitive_text(text: str, *, max_length: int = 240) -> str:
@@ -24,18 +40,19 @@ def scrub_sensitive_text(text: str, *, max_length: int = 240) -> str:
 
 
 def sanitize_exception_summary(exc: Exception, *, operation: str) -> str:
-    """Build a bounded, secret-free error summary from an exception."""
+    """Build a bounded public summary without exposing exception/provider text."""
 
+    safe_operation = _safe_operation_label(operation)
     if isinstance(exc, TimeoutError):
-        return f"{operation} timed out before receiving a valid response."
+        return f"{safe_operation} timed out before receiving a valid response."
     if isinstance(exc, ValidationError):
         return (
-            f"{operation} returned output that failed schema validation "
+            f"{safe_operation} returned output that failed schema validation "
             f"({len(exc.errors())} error(s))."
         )
     if isinstance(exc, ValueError):
-        return scrub_sensitive_text(f"{operation} failed validation: {exc}")
-    return f"{operation} failed due to an unexpected {type(exc).__name__}."
+        return f"{safe_operation} rejected an invalid value."
+    return f"{safe_operation} failed due to an unexpected provider error."
 
 
 def build_error_context(

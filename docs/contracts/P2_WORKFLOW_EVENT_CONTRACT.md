@@ -2,7 +2,7 @@
 
 **Owner:** Member 1 — AI & Multi-Agent Orchestration Lead  
 **Audience:** Members 1, 2, 3, and 4  
-**Status:** Member 1 internal `WorkflowEvent` schema validated and standardized; external wire alignment items marked `DECISION REQUIRED — TEAM AGREEMENT`.
+**Status:** Member 1 internal `WorkflowEvent` schema validated and standardized. Member 2 proposes an external `id` + `type` envelope; final wire mapping, event names and replay identity remain pending Members 1, 3 and 4 confirmation.
 
 ---
 
@@ -45,14 +45,14 @@ All graph nodes in `app/orchestration/nodes.py` and `app/orchestration/execution
 
 | Aspect | Master Arch §11 & Brief v1.1 §17 | Member 2 `Day-2-Design.md` §2 & §4 | Member 1 Current `WorkflowEvent` | Status |
 |---|---|---|---|---|
-| Primary event ID key | `id` | `event_id` | `event_id` | **DECISION REQUIRED — TEAM AGREEMENT** |
-| Event type key | `type` | `event_type` | `type` | **DECISION REQUIRED — TEAM AGREEMENT** |
+| Primary event ID key | `id` | `event_id` | `event_id` internally | **Member 2 proposes external `id`; pending M1/M3/M4 confirmation** |
+| Event type key | `type` | `event_type` | `type` internally | **Member 2 proposes external `type`; pending M1/M3/M4 confirmation** |
 | `execution_id` on SSE wire | Present | Omitted from §4 SSE JSON example | Present | **DECISION REQUIRED — TEAM AGREEMENT** |
 | `schema_version` on SSE wire | Present | Omitted from §4 SSE JSON example | Present (`1`) | **DECISION REQUIRED — TEAM AGREEMENT** |
 | `sequence` on SSE wire | Present | Stored in DB (`Unique (project_id, sequence)`); `Last-Event-ID` resolves to it | Execution-local `1..N` in standalone mode | **Ownership defined (§3)** |
 | QA event granularity | `qa.started`, `qa.approved`, `qa.rejected` (M1 Spec §14) / `qa.review_*` (Brief §18) | Not itemized in Day-2 | `qa.review_completed` with `payload.verdict` | **DECISION REQUIRED — TEAM AGREEMENT** |
 
-Because `PHASE_0_CONTRACT_FREEZE.md` (`G0-06`) did not record which wire field pair (`id`+`type` vs `event_id`+`event_type`) was ratified at G0, Member 1 retains one consistent internal Pydantic schema (`WorkflowEvent`) and leaves final SSE wire key mapping to the team agreement / Member 2's SSE serializer.
+The local G0 freeze file marks G0-06 as ratified but does not reproduce the exact field-level value. Member 2 now proposes external `id` + `type`. Member 1 retains the current internal Pydantic field names until Members 1, 3 and 4 confirm the proposal; Member 2 owns the eventual persistence/SSE adapter mapping.
 
 ---
 
@@ -68,7 +68,7 @@ Because `PHASE_0_CONTRACT_FREEZE.md` (`G0-06`) did not record which wire field p
    - **Production persistence (Member 2):** Member 1 does **not** allocate database sequences across executions or projects. When Member 2 persists events into `workflow_events` (`Unique (project_id, sequence)`), Member 2 assigns the authoritative project-scoped sequence in the database transaction before broadcasting to SSE subscribers.
 4. **Event identity across retries:**
    - **Provider-level retries (`invoke_with_retry`):** Retries execute *inside* a single graph node (`project_manager`, specialist, or `qa_review`). Intermediate failed provider attempts do **not** emit duplicate domain events; only the terminal outcome of the node emits a single `WorkflowEvent` recording `payload.provider_attempts`.
-   - **LangGraph checkpoint replay:** When Member 2 streams `graph.astream(..., stream_mode="updates")`, each committed superstep emits new events once; persisting by `event_id` (unique constraint / `ON CONFLICT DO NOTHING`) ensures checkpoint recovery never duplicates already-persisted events.
+   - **Delivery deduplication vs. execution replay:** A unique event ID can deduplicate repeated delivery of the **same already-emitted envelope**. It does not guarantee a stable ID if an uncheckpointed graph node is re-executed; a new execution of that node can generate a new UUID for the same logical operation. Therefore event-ID uniqueness alone is not an exactly-once replay guarantee. Before production SSE, Member 2 owns documenting and implementing the durable replay identity/ordering strategy at the persistence/checkpoint boundary.
 
 ---
 

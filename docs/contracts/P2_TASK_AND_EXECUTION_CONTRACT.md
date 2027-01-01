@@ -13,6 +13,19 @@
 
 Where `PHASE_0_CONTRACT_FREEZE.md` §5 and Master System Architecture v1.0 §9.5 agree, Member 1 aligns directly with that baseline. Where Member 2's SQL/OpenAPI conflicts with Master Architecture v1.0 and no G0 ratified tie-breaker exists in the repository, Member 1 does **not** invent a decision and flags **`DECISION REQUIRED — TEAM AGREEMENT`**.
 
+### 1.1 Member 2 proposals after independent G2 review (2027-01-02)
+
+Member 2 independently verified PR #2 at `67aed306de11f75342ff7d227c9b14b3b21f6418` and proposed the following shared resolutions. These are **proposals for Members 1–4 to confirm**, not yet a ratified replacement for the unavailable field-level G0 decision record:
+
+| Contract area | Member 2 proposal | Required confirmation |
+|---|---|---|
+| Task lifecycle | Adopt the canonical 10-state lifecycle already implemented by Member 1. Preserve distinct states; reconcile SQL/OpenAPI through an explicit adapter and, if approved, a later additive migration. | Members 1, 3 and 4 confirm that the state set and transitions satisfy execution and client workflows; Member 2 owns SQL/API mapping. |
+| Task priority | `LOW`, `MEDIUM`, `HIGH`, `URGENT` (uppercase wire values). This implies `MEDIUM` maps to the existing SQL `normal` value only at an explicitly defined persistence boundary, not by changing semantic meaning silently. | Members 1, 3 and 4 confirm enum names and consumer rendering/ordering; Member 2 confirms DB/API mapping. |
+| External workflow event envelope | Use `id` and `type`; retain `execution_id`, `organization_id`, `project_id`, `task_id`, `agent_id`, `sequence`, `occurred_at`, `schema_version`, and `payload`. | Members 1, 3 and 4 confirm field names, nullable behavior, event names and client decoding; Member 2 confirms SSE/persistence mapping. |
+| Task and agent identity | Preserve semantic task/agent keys inside orchestration; map to database UUID primary keys using project-scoped `task_key` and organization-scoped `agent_key`. | Members 1, 3 and 4 confirm client-facing identifiers and dependency/assignment references; Member 2 owns persistence mapping. |
+
+Do not change enum values or external serialization based solely on this proposal. Record explicit confirmation or a concrete counterproposal from each affected member before treating these choices as frozen.
+
 ---
 
 ## 2. Finding A — Task Lifecycle vs. Execution Lifecycle
@@ -82,7 +95,7 @@ Until that decision is ratified, `Member 2`'s adapter can project `TaskStatus` -
 
 ## 3. Finding C — Priority & Canonical Message Types
 
-### 3.1 Priority Comparison (`DECISION REQUIRED — TEAM AGREEMENT`)
+### 3.1 Priority Comparison (Member 2 proposal pending Members 1, 3 and 4 confirmation)
 
 | Source | Enum Values |
 |---|---|
@@ -90,10 +103,7 @@ Until that decision is ratified, `Member 2`'s adapter can project `TaskStatus` -
 | EnterpriseOS HQ Brief v1.1 §17 (`EnterpriseTask`) | `LOW`, `MEDIUM`, `HIGH`, `URGENT` |
 | Member 2 `20270101000100_workspace.sql` & `Sprint-1-OpenAPI.yaml` | `low`, `normal`, `high`, `urgent` |
 
-Per `PHASE_0_CONTRACT_FREEZE.md` §4 (`G0-04`) and §9, Member 1 does **not** arbitrarily change `CRITICAL` to `URGENT` or `normal`. **DECISION REQUIRED — TEAM AGREEMENT** on:
-1. Top severity label (`CRITICAL` vs `URGENT`),
-2. Middle label (`MEDIUM` vs `normal`), and
-3. Wire casing (`UPPERCASE` vs `lowercase`).
+Member 2 proposes the canonical vocabulary `LOW`, `MEDIUM`, `HIGH`, `URGENT` with uppercase wire values. This is pending confirmation by Members 1, 3 and 4. The existing SQL `normal` value must be mapped explicitly to `MEDIUM` only if that semantic mapping is accepted; do not silently collapse or rewrite stored values. Until the affected members confirm, the current implementation value `CRITICAL` remains unchanged and priority alignment is not considered complete.
 
 ### 3.2 Canonical Message Types (Resolved & Verified)
 
@@ -131,4 +141,4 @@ Per `PHASE_0_CONTRACT_FREEZE.md` §4 (`G0-04`) and §9, Member 1 does **not** ar
 
 Member 2's `20270101000100_workspace.sql` and `Sprint-1-OpenAPI.yaml` define `tasks.id`, `tasks.dependencies[]`, and `agents.id` as `UUID`, whereas Member 1's `PlannedTask.task_id` (`task_001`) and `AgentDefinition.agent_id` (`research_analyst`) are stable semantic slugs (`^[a-z][a-z0-9_]{2,63}$`).
 
-**Proposed resolution (`DECISION REQUIRED — TEAM AGREEMENT`):** Keep semantic slugs inside LangGraph planning/prompts (so LLM plans stay human-readable and deterministic) and have Member 2's persistence adapter maintain deterministic org/project `agent_key <-> agents.id (uuid)` and `task_key <-> tasks.id (uuid)` mappings (e.g., adding `agent_key text` on `agents` and `task_key text` on `tasks` in a future additive migration).
+**Member 2 proposal (pending Members 1, 3 and 4 confirmation):** Keep semantic slugs inside LangGraph planning/prompts (so plans remain human-readable and deterministic) and have Member 2's persistence adapter maintain a project-scoped `task_key <-> tasks.id (uuid)` mapping and an organization-scoped `agent_key <-> agents.id (uuid)` mapping. Any required columns or indexes must be introduced through a later additive migration approved by Member 2; no existing migration is changed here. Confirm how dependencies, assignments, messages and event references resolve across this boundary before client serialization.
