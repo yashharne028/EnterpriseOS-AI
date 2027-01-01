@@ -1,0 +1,5 @@
+# Member 1 orchestration dependencies.
+# Merge these direct dependencies into backend/requirements.txt when Member 2
+# consolidates the shared backend dependency manifest.
+langgraph>=1.0,<2.0
+pydantic>=2.10,<3.0
