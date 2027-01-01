@@ -79,14 +79,14 @@ The default mock workflow is:
 
 ## 6. Verification results
 
-Executed locally on 2027-01-01 from `backend/`:
+Executed locally on 2027-01-01 from `backend/` (post-G2 remediation):
 
-- `ruff check app scripts tests` — passed.
-- `ruff format --check app scripts tests` — passed; 34 files already formatted.
-- `python -m pytest -q` — **37 passed**.
-- `pip check` — no broken requirements found.
-- Default CLI smoke test — exit code 0; three tasks executed, three QA approvals, zero revisions, 24 structured messages, 17 operational events; final status `COMPLETED`.
-- Phase 1 regression CLI (`--plan-only`) — ends at `READY_FOR_EXECUTION` with `PLANNING_AND_ASSIGNMENT_ONLY`.
+- `ruff check app scripts tests` — passed (`All checks passed!`).
+- `ruff format --check app scripts tests` — passed (`38 files already formatted`).
+- `python -m pytest -q` — **83 passed**.
+- `pip check` — `No broken requirements found.`
+- Default CLI smoke test — exit code 0; three tasks executed and transitioned to `COMPLETED`, three QA approvals, zero revisions, 24 structured messages, 17 operational events; final status `COMPLETED`, `current_stage: WORKFLOW_COMPLETED`.
+- Phase 1 regression CLI (`--plan-only`) — exit code 0; `workflow_status: RUNNING`, `current_stage: READY_FOR_EXECUTION`, `execution_scope: PLANNING_AND_ASSIGNMENT_ONLY`, `task_001: ASSIGNED`, `task_002`/`task_003: BACKLOG`.
 
 ## 7. Reproduction commands
 
@@ -111,23 +111,45 @@ python -m scripts.run_enterprise --plan-only --objective "Prepare a comprehensiv
 
 - Specialist and QA outputs are deterministic mock content, not live model output.
 - The mock provider does not use web search, document retrieval, or other external tools; its evidence lists remain empty.
-- The default dependency chain produces two linked clarification request/response exchanges, each recorded as one round in graph state. The disagreement helper is also covered by a two-round limit test; the default scenario does not need a disagreement to complete.
+- The default dependency chain produces two linked clarification request/response exchanges, each recorded as one round in graph state. The disagreement helper and dependent-task multi-revision path are also verified by automated tests (`test_agent_communication.py`, `test_runtime_integration.py`).
 - Application-domain records are not persisted to PostgreSQL.
 - No live FastAPI, SSE, FCM, or human approval/resume integration is included.
-- The graph accepts an injected checkpointer but production checkpointer setup remains Member 2's work.
+- The graph accepts an injected checkpointer (`InMemorySaver` verified across isolated threads) and runtime config, while production PostgreSQL checkpointer setup remains Member 2's work.
 - Human-requested rework remains distinct from autonomous QA revision and is a later workflow concern.
 
-## 9. G2 review and sign-off
+## 9. Member 2 G2 review remediation summary
+
+Member 2's `G2 review — Member 2 — Backend and Infrastructure` findings (A–G) were audited against `origin/feature/database-architecture`, `origin/feature/database-migrations`, `PHASE_0_CONTRACT_FREEZE.md`, and Master System Architecture v1.0:
+
+| Finding | Remediation status | Details & artifact references |
+|---|---|---|
+| **A. Task lifecycle** | **Resolved in Member 1; DB alignment `DECISION REQUIRED`** | Added canonical 10-state `TaskStatus`, `VALID_TASK_TRANSITIONS`, `transition_task_status()`, and per-task state tracking across planning, execution, revision, and escalation. Documented lossy vs non-lossy differences against Member 2's SQL `pending`/`revision_requested`/`escalated`/`failed` and proposed additive SQL alignment in [P2_TASK_AND_EXECUTION_CONTRACT.md](../contracts/P2_TASK_AND_EXECUTION_CONTRACT.md). |
+| **B. Workflow event envelope** | **Resolved internally; wire naming `DECISION REQUIRED`** | Replaced duplicate `_event()` helpers with shared `WorkflowEvent` + `build_workflow_event()` emitting UTC `"Z"` timestamps and JSON-serializable payloads. Documented sequence allocation ownership (Member 2 allocates project-level DB `sequence`), retry idempotency, and wire discrepancies (`id`/`event_id`, `type`/`event_type`) in [P2_WORKFLOW_EVENT_CONTRACT.md](../contracts/P2_WORKFLOW_EVENT_CONTRACT.md). |
+| **C. Priority & message types** | **Messages resolved; Priority `DECISION REQUIRED`** | Verified all 12 canonical `AgentMessageType` members (`PROGRESS`, `ACKNOWLEDGEMENT`, `DISAGREEMENT`, etc.) with parametrized contract tests rejecting `PROGRESS_UPDATE` and `ACKNOWLEDGMENT`. Preserved `TaskPriority` (`CRITICAL`) without guessing until `G0-04` (`CRITICAL` vs `URGENT` vs `normal`) is confirmed by team agreement. |
+| **D. Execution identity & lifecycle** | **Resolved in Member 1; slug-to-UUID `DECISION REQUIRED`** | Added `build_backend_initial_state()` (requiring backend-issued `organization_id`, `project_id`, `execution_id`, `thread_id`), pairwise-distinct UUID checks, entry-node `validate_runtime_identities()` (validating `RunnableConfig.configurable.thread_id`), and `READY_FOR_EXECUTION` stage separation. Documented semantic slug vs SQL UUID mapping proposal in [P2_TASK_AND_EXECUTION_CONTRACT.md](../contracts/P2_TASK_AND_EXECUTION_CONTRACT.md). |
+| **E. Runtime integration boundary** | **Resolved & tested** | Updated `create_enterprise_graph()` to use fail-closed `AIRuntimeSettings` defaults and support independent `qa_provider` injection alongside `provider` and `specialist_provider`. Verified direct graph invocation and `InMemorySaver` cross-thread checkpoint isolation in `tests/test_runtime_integration.py` and documented adapter usage in [MEMBER_2_GRAPH_ADAPTER.md](../integration/MEMBER_2_GRAPH_ADAPTER.md). |
+| **F. State serialization & validation** | **Resolved & documented** | Verified strict Pydantic `extra="forbid"`, UUID/UTC `"Z"` JSON round-tripping, and documented state-based `PlannedTask.dependencies` context filtering (pre-join-table) plus all 4 scenario JSON payloads in [P2_SERIALIZATION_EXAMPLES.md](../integration/P2_SERIALIZATION_EXAMPLES.md). |
+| **G. Failure & budget behavior** | **Resolved & tested (including bug fixes)** | Added bounded retry/timeout/budget enforcement to `project_manager_node`, fixed a multi-revision `DebateRoundLimitError` crash on dependent tasks (`revision_number > 0`), added `ErrorContext` secret scrubbing (`events.py`), and added tests for invalid QA outputs, planning failures, provider retry isolation from QA revisions, and sanitized errors. |
+
+### Remaining items requiring team agreement (`DECISION REQUIRED — TEAM AGREEMENT`)
+
+1. **Task lifecycle alignment (`G0-07`):** Confirm whether Member 2 adopts canonical 10-state `TaskStatus` (`BACKLOG..CANCELLED`, additive SQL constraint) or defines an agreed lossy projection from Member 2's 8-state `tasks.status` (`pending`, `revision_requested`, `escalated`, `failed`).
+2. **Task priority enum (`G0-04`):** Confirm `CRITICAL` vs `URGENT`, `MEDIUM` vs `normal`, and wire casing (`UPPER` vs `lower`).
+3. **Workflow event wire envelope (`G0-06`):** Confirm `id` + `type` vs `event_id` + `event_type`, presence of `execution_id`/`schema_version` on SSE wire, and granular QA/task event names (`qa.review_completed` vs `qa.review_approved`/`qa.approved`).
+4. **Task & agent semantic slug vs SQL UUID mapping (`G0-02`):** Confirm `task_key` / `agent_key` correlation columns in Member 2's persistence adapter.
+
+## 10. G2 review and sign-off
 
 - [x] At least two specialist nodes with distinct role prompts and task-scoped context.
 - [x] Structured specialist result and QA review contracts.
-- [x] Canonical message types and bounded clarification/disagreement helper.
+- [x] Canonical 12 message types and bounded clarification/disagreement helper.
 - [x] QA verdicts and actionable rejection feedback.
 - [x] Three-revision enforcement and escalation.
-- [x] Provider timeout/retry/call-budget and invalid-output handling.
-- [x] End-to-end local mock demonstration and automated tests.
-- [ ] Member 2 reviews the orchestration/runtime integration boundary for the next persistence/API milestone.
-- [ ] Members 3 and 4 review the task, assignment, message, and event data shapes for their consumers.
-- [ ] Affected-member G2 review and explicit gate Pass are recorded.
+- [x] Provider timeout/retry/call-budget, planning failure, and sanitized error handling.
+- [x] Direct graph invocation, separate QA provider injection, and `InMemorySaver` checkpoint isolation tests.
+- [x] End-to-end local mock demonstration and 83 automated tests.
+- [ ] Member 2 signs off on the runtime integration boundary and adapter contracts.
+- [ ] Members 3 and 4 review the task, assignment, message, priority, and event data shapes for their consumers.
+- [ ] Team agreement recorded for `DECISION REQUIRED` items and explicit G2 gate Pass issued.
 
-**Current decision: P2 is In Review.** The local mock workflow and all local G2 technical checks are passing. Cross-member consumer review and explicit G2 sign-off remain open. Do not advance to P3 until G2 is accepted and Member 2's persistence/API integration plan is ready.
+**Current decision: P2 is In Review.** Local remediation and all 83 local automated checks pass. Cross-member G2 review, `DECISION REQUIRED` team alignments, and explicit G2 sign-off remain open. Do not advance to P3 until G2 is explicitly passed.

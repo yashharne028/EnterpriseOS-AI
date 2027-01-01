@@ -21,12 +21,30 @@ from app.orchestration.nodes import (
     make_project_manager_node,
     make_task_dispatcher_node,
     route_after_plan_validation,
+    route_after_project_manager,
 )
 from app.orchestration.state import EnterpriseState
 from app.providers.base import PlanningProvider
-from app.providers.mock import MockLLMProvider
-from app.providers.mock_specialist_runtime import MockSpecialistRuntimeProvider
-from app.providers.specialist_runtime import SpecialistRuntimeProvider
+from app.providers.runtime import (
+    create_planning_provider,
+    create_qa_review_provider,
+    create_specialist_runtime_provider,
+)
+from app.providers.specialist_runtime import (
+    QAReviewProvider,
+    SpecialistExecutionProvider,
+)
+
+
+def _resolve_qa_provider(
+    specialist_provider: SpecialistExecutionProvider | None,
+    qa_provider: QAReviewProvider | None,
+) -> QAReviewProvider:
+    if qa_provider is not None:
+        return qa_provider
+    if specialist_provider is not None and hasattr(specialist_provider, "review_task"):
+        return specialist_provider  # type: ignore[return-value]
+    return create_qa_review_provider()
 
 
 def create_enterprise_graph(
@@ -35,7 +53,8 @@ def create_enterprise_graph(
     config: RunnableConfig | None = None,
     registry: AgentRegistry | None = None,
     provider: PlanningProvider | None = None,
-    specialist_provider: SpecialistRuntimeProvider | None = None,
+    specialist_provider: SpecialistExecutionProvider | None = None,
+    qa_provider: QAReviewProvider | None = None,
     execute_specialists: bool = True,
 ):
     """Compile the planning graph, optionally extending it through bounded QA.
@@ -45,8 +64,13 @@ def create_enterprise_graph(
     """
 
     active_registry = registry or build_default_registry()
-    active_planning_provider = provider or MockLLMProvider()
-    active_specialist_provider = specialist_provider or MockSpecialistRuntimeProvider()
+    active_planning_provider = provider or create_planning_provider()
+    active_specialist_provider = (
+        specialist_provider
+        if specialist_provider is not None
+        else create_specialist_runtime_provider()
+    )
+    active_qa_provider = _resolve_qa_provider(specialist_provider, qa_provider)
 
     builder = StateGraph(EnterpriseState)
     builder.add_node(
@@ -60,7 +84,11 @@ def create_enterprise_graph(
     )
 
     builder.add_edge(START, "project_manager")
-    builder.add_edge("project_manager", "plan_validation")
+    builder.add_conditional_edges(
+        "project_manager",
+        route_after_project_manager,
+        {"validate": "plan_validation", "fail": END},
+    )
     builder.add_conditional_edges(
         "plan_validation",
         route_after_plan_validation,
@@ -82,7 +110,7 @@ def create_enterprise_graph(
             "qa_review",
             make_qa_review_node(
                 registry=active_registry,
-                provider=active_specialist_provider,
+                provider=active_qa_provider,
             ),
         )
         builder.add_node("revision_request", make_revision_request_node())

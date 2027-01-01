@@ -5,6 +5,8 @@ from enum import StrEnum
 
 from app.providers.base import PlanningProvider
 from app.providers.mock import MockLLMProvider
+from app.providers.mock_specialist_runtime import MockSpecialistRuntimeProvider
+from app.providers.specialist_runtime import QAReviewProvider, SpecialistRuntimeProvider
 
 
 class AIProviderMode(StrEnum):
@@ -15,7 +17,7 @@ class AIProviderMode(StrEnum):
 
 @dataclass(frozen=True)
 class AIRuntimeSettings:
-    """Minimal, secret-free configuration for the Phase 1 planning runtime."""
+    """Minimal, secret-free configuration for the Phase 1/2 local runtime."""
 
     provider_mode: AIProviderMode = AIProviderMode.MOCK
 
@@ -42,12 +44,32 @@ class AIRuntimeSettings:
 def create_planning_provider(
     settings: AIRuntimeSettings | None = None,
 ) -> PlanningProvider:
-    """Build the configured provider. Phase 1 intentionally supports mock only."""
+    """Build the configured planning provider, failing closed if unsupported."""
 
     runtime_settings = settings or AIRuntimeSettings.from_environment()
 
     if runtime_settings.provider_mode is AIProviderMode.MOCK:
         return MockLLMProvider()
 
-    # Defensive guard for future enum expansion.
     raise ValueError(f"Provider mode '{runtime_settings.provider_mode}' is not implemented.")
+
+
+def create_specialist_runtime_provider(
+    settings: AIRuntimeSettings | None = None,
+) -> SpecialistRuntimeProvider:
+    """Build the configured specialist runtime provider, failing closed if unsupported."""
+
+    runtime_settings = settings or AIRuntimeSettings.from_environment()
+
+    if runtime_settings.provider_mode is AIProviderMode.MOCK:
+        return MockSpecialistRuntimeProvider()
+
+    raise ValueError(f"Provider mode '{runtime_settings.provider_mode}' is not implemented.")
+
+
+def create_qa_review_provider(
+    settings: AIRuntimeSettings | None = None,
+) -> QAReviewProvider:
+    """Build the configured independent QA review provider."""
+
+    return create_specialist_runtime_provider(settings)

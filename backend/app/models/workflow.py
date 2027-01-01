@@ -1,11 +1,14 @@
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class TaskPriority(StrEnum):
+    # Pending team confirmation at G0-04 compatibility review:
+    # Brief v1.1 uses URGENT; Member 2 SQL/OpenAPI uses lowercase low/normal/high/urgent.
     LOW = "LOW"
     MEDIUM = "MEDIUM"
     HIGH = "HIGH"
@@ -22,6 +25,61 @@ class ExecutionStatus(StrEnum):
     CANCELLED = "CANCELLED"
 
 
+class TaskStatus(StrEnum):
+    BACKLOG = "BACKLOG"
+    READY = "READY"
+    ASSIGNED = "ASSIGNED"
+    IN_PROGRESS = "IN_PROGRESS"
+    WAITING = "WAITING"
+    BLOCKED = "BLOCKED"
+    IN_REVIEW = "IN_REVIEW"
+    REVISION_REQUIRED = "REVISION_REQUIRED"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
+
+
+VALID_TASK_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
+    TaskStatus.BACKLOG: frozenset({TaskStatus.READY, TaskStatus.BLOCKED, TaskStatus.CANCELLED}),
+    TaskStatus.READY: frozenset({TaskStatus.ASSIGNED, TaskStatus.BLOCKED, TaskStatus.CANCELLED}),
+    TaskStatus.ASSIGNED: frozenset(
+        {TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED, TaskStatus.CANCELLED}
+    ),
+    TaskStatus.IN_PROGRESS: frozenset(
+        {TaskStatus.WAITING, TaskStatus.BLOCKED, TaskStatus.IN_REVIEW, TaskStatus.CANCELLED}
+    ),
+    TaskStatus.WAITING: frozenset(
+        {TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED, TaskStatus.CANCELLED}
+    ),
+    TaskStatus.BLOCKED: frozenset(
+        {TaskStatus.READY, TaskStatus.ASSIGNED, TaskStatus.IN_PROGRESS, TaskStatus.CANCELLED}
+    ),
+    TaskStatus.IN_REVIEW: frozenset(
+        {
+            TaskStatus.COMPLETED,
+            TaskStatus.REVISION_REQUIRED,
+            TaskStatus.BLOCKED,
+            TaskStatus.CANCELLED,
+        }
+    ),
+    TaskStatus.REVISION_REQUIRED: frozenset(
+        {TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED, TaskStatus.CANCELLED}
+    ),
+    TaskStatus.COMPLETED: frozenset(),
+    TaskStatus.CANCELLED: frozenset(),
+}
+
+
+def transition_task_status(current: TaskStatus, target: TaskStatus) -> TaskStatus:
+    """Validate and apply an explicit task lifecycle transition."""
+
+    if current is target:
+        return target
+    allowed = VALID_TASK_TRANSITIONS[current]
+    if target not in allowed:
+        raise ValueError(f"Invalid task status transition: '{current.value}' -> '{target.value}'")
+    return target
+
+
 class PlannedTask(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -32,6 +90,7 @@ class PlannedTask(BaseModel):
     assigned_agent_id: str | None = None
     dependencies: list[str] = Field(default_factory=list, max_length=12)
     priority: TaskPriority = TaskPriority.MEDIUM
+    status: TaskStatus = TaskStatus.BACKLOG
     acceptance_criteria: list[str] = Field(min_length=1, max_length=12)
     expected_deliverables: list[str] = Field(min_length=1, max_length=8)
 
@@ -87,7 +146,7 @@ class AgentTaskResult(BaseModel):
 
     task_id: str
     agent_id: str
-    status: str
+    status: TaskStatus = TaskStatus.COMPLETED
     summary: str = Field(min_length=1, max_length=1000)
     content: str = Field(min_length=1, max_length=20_000)
     evidence: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
@@ -129,3 +188,34 @@ class QAReview(BaseModel):
         if self.verdict is QAVerdict.REJECTED and not self.revision_instructions:
             raise ValueError("Rejected QA reviews must include revision instructions")
         return self
+
+
+class ErrorContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,79}$")
+    summary: str = Field(min_length=1, max_length=300)
+    category: str = Field(default="ORCHESTRATION", pattern=r"^[A-Z][A-Z0-9_]{1,39}$")
+    retryable: bool = False
+
+
+class WorkflowEvent(BaseModel):
+    """Execution-level event envelope emitted by the AI orchestration graph.
+
+    Note: `sequence` is execution-local within standalone graph state. Member 2's
+    persistence layer owns authoritative project-scoped sequence allocation.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: UUID = Field(default_factory=uuid4)
+    sequence: int = Field(ge=1)
+    organization_id: UUID
+    project_id: UUID
+    execution_id: UUID
+    task_id: str | None = None
+    agent_id: str | None = None
+    type: str = Field(pattern=r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+    occurred_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    schema_version: int = Field(default=1, ge=1)
+    payload: dict[str, Any] = Field(default_factory=dict)

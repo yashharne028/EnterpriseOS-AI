@@ -4,8 +4,8 @@ from app.models.agent import AgentDefinition
 from app.models.workflow import AgentTaskResult, PlannedTask, QAReview
 
 
-class SpecialistRuntimeProvider(Protocol):
-    """Provider contract for bounded specialist execution and QA review."""
+class SpecialistExecutionProvider(Protocol):
+    """Provider contract for bounded specialist task execution."""
 
     async def execute_task(
         self,
@@ -17,6 +17,10 @@ class SpecialistRuntimeProvider(Protocol):
         """Execute one task with only its authorized task-scoped context."""
         ...
 
+
+class QAReviewProvider(Protocol):
+    """Provider contract for independent QA and compliance review."""
+
     async def review_task(
         self,
         *,
@@ -27,3 +31,7 @@ class SpecialistRuntimeProvider(Protocol):
     ) -> QAReview:
         """Return a structured QA decision and actionable revision feedback."""
         ...
+
+
+class SpecialistRuntimeProvider(SpecialistExecutionProvider, QAReviewProvider, Protocol):
+    """Combined runtime contract implemented by unified local mock providers."""

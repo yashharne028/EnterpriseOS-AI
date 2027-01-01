@@ -40,6 +40,7 @@ async def run(objective: str, *, plan_only: bool = False) -> None:
         "thread_id": result["thread_id"],
         "workflow_status": result["workflow_status"],
         "current_stage": result["current_stage"],
+        "task_statuses": {task["task_id"]: task["status"] for task in result.get("tasks", [])},
         "project_plan": result.get("project_plan"),
         "execution_order": result.get("execution_order", []),
         "agent_assignments": result.get("agent_assignments", []),

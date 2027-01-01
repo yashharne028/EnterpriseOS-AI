@@ -3,7 +3,13 @@ from collections.abc import Sequence
 from pydantic import ValidationError
 
 from app.agents.registry import AgentRegistry, AgentRegistryError
-from app.models.workflow import ExecutionBudget, PlannedTask, ProjectPlan
+from app.models.workflow import (
+    ExecutionBudget,
+    PlannedTask,
+    ProjectPlan,
+    TaskStatus,
+    transition_task_status,
+)
 
 
 class PlanValidationError(ValueError):
@@ -57,7 +63,14 @@ def validate_and_assign_plan(
         except AgentRegistryError as exc:
             raise PlanValidationError(f"Cannot assign task '{task.task_id}': {exc}") from exc
 
-        assigned_tasks.append(task.model_copy(update={"assigned_agent_id": agent.agent_id}))
+        initial_status = (
+            transition_task_status(task.status, TaskStatus.READY)
+            if not task.dependencies
+            else TaskStatus.BACKLOG
+        )
+        assigned_tasks.append(
+            task.model_copy(update={"assigned_agent_id": agent.agent_id, "status": initial_status})
+        )
 
     execution_order = _topological_order(assigned_tasks)
     tasks_by_id = {task.task_id: task for task in assigned_tasks}

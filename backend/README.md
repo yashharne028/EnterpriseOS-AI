@@ -83,11 +83,18 @@ python -m pip check
 ## Package boundaries
 
 - `app/agents/`: registered agent definitions, specialized prompts, and task-scoped context building.
-- `app/models/`: validated AI-domain, task-result, execution-budget, and QA contracts.
-- `app/orchestration/`: graph state, planning nodes, plan validation, specialist/QA execution, revision and escalation routing.
-- `app/providers/`: planning/runtime protocols and deterministic mock providers.
-- `app/communication/`: canonical message models and bounded clarification/disagreement coordination.
+- `app/models/`: validated AI-domain, task-lifecycle (`TaskStatus`, `transition_task_status`), task-result, execution-budget, `WorkflowEvent`, `ErrorContext`, and QA contracts.
+- `app/orchestration/`: graph state (`build_initial_state`, `build_backend_initial_state`, `validate_runtime_identities`), planning nodes, plan validation, specialist/QA execution, retry/sanitization helpers, revision and escalation routing.
+- `app/providers/`: planning/specialist/QA provider protocols (`PlanningProvider`, `SpecialistExecutionProvider`, `QAReviewProvider`) and fail-closed deterministic mock providers.
+- `app/communication/`: canonical 12-type message models and bounded clarification/disagreement coordination (max 2 rounds per issue).
 - `app/tools/`: metadata-only allowlisted tool registry; execution adapters are deferred.
-- `tests/`: deterministic unit, context-isolation, communication, retry, revision-budget, and graph tests.
+- `tests/`: deterministic unit, context-isolation, communication, identity, provider retry, revision-budget, checkpoint-isolation, and direct graph integration tests.
 
-Member 2 owns FastAPI transport, database migrations/repositories, authentication/RLS, application persistence, and production SSE/checkpointer integration. Member 1's graph accepts an injected checkpointer; this package does not create database connections or manage checkpoint tables.
+Member 2 owns FastAPI transport, database migrations/repositories, authentication/RLS, application persistence, and production SSE/checkpointer integration. Member 1's `create_enterprise_graph(checkpointer=..., config=...)` accepts an injected checkpointer and runtime providers; this package does not create database connections or manage checkpoint tables.
+
+## Integration contracts and G2 documentation
+
+- `../docs/contracts/P2_TASK_AND_EXECUTION_CONTRACT.md`: task lifecycle, priority, message types, and identifier ownership.
+- `../docs/contracts/P2_WORKFLOW_EVENT_CONTRACT.md`: `WorkflowEvent` envelope, sequence ownership, UTC format, and success/failure examples.
+- `../docs/integration/MEMBER_2_GRAPH_ADAPTER.md`: FastAPI graph adapter pattern, provider injection, state-based dependencies, and additive SQL proposals.
+- `../docs/integration/P2_SERIALIZATION_EXAMPLES.md`: verified JSON serialization outputs across success, revision, escalation, and provider failure paths.

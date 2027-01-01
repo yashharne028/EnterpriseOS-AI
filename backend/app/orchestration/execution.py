@@ -1,13 +1,11 @@
-import asyncio
-from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from pydantic import ValidationError
 
 from app.agents.context import build_task_scoped_context
 from app.agents.registry import AgentRegistry
+from app.communication.coordination import DebateRoundLimitError
 from app.communication.coordinator import AgentCommunicationCoordinator
 from app.communication.message_models import AgentMessage, AgentMessageType
 from app.models.workflow import (
@@ -16,9 +14,16 @@ from app.models.workflow import (
     PlannedTask,
     QAReview,
     QAVerdict,
+    TaskStatus,
+    transition_task_status,
 )
+from app.orchestration.events import build_error_context, build_workflow_event
+from app.orchestration.retry import ProviderInvocationError, invoke_with_retry
 from app.orchestration.state import EnterpriseState
-from app.providers.specialist_runtime import SpecialistRuntimeProvider
+from app.providers.specialist_runtime import (
+    QAReviewProvider,
+    SpecialistExecutionProvider,
+)
 
 SPECIALIST_AGENT_IDS = (
     "research_analyst",
@@ -28,49 +33,26 @@ SPECIALIST_AGENT_IDS = (
 )
 
 
-class ProviderInvocationError(RuntimeError):
-    def __init__(self, message: str, *, attempts: int) -> None:
-        super().__init__(message)
-        self.attempts = attempts
-
-
-async def _invoke_with_retry(
-    operation: Callable[[], Awaitable[Any]],
-    *,
-    retries: int,
-    timeout_seconds: float,
-    calls_used: int,
-    max_calls: int,
-) -> tuple[Any, int]:
-    attempts = 0
-    last_error: Exception | None = None
-
-    for _ in range(retries + 1):
-        if calls_used + attempts >= max_calls:
-            raise ProviderInvocationError(
-                "The configured LLM call budget has been exhausted.",
-                attempts=attempts,
-            )
-        attempts += 1
-        try:
-            return await asyncio.wait_for(operation(), timeout=timeout_seconds), attempts
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            last_error = exc
-
-    raise ProviderInvocationError(
-        f"Provider operation failed after {attempts} bounded attempt(s): {last_error}",
-        attempts=attempts,
-    ) from last_error
-
-
 def _current_task(state: EnterpriseState) -> PlannedTask:
     tasks = state.get("tasks", [])
     index = state.get("current_task_index", 0)
     if index < 0 or index >= len(tasks):
         raise ValueError(f"Current task index {index} is outside the task list")
     return PlannedTask.model_validate(tasks[index])
+
+
+def _transition_tasks(
+    state: EnterpriseState,
+    transitions: dict[str, TaskStatus],
+) -> list[dict[str, Any]]:
+    updated: list[dict[str, Any]] = []
+    for raw_task in state.get("tasks", []):
+        task = PlannedTask.model_validate(raw_task)
+        if task.task_id in transitions:
+            target = transitions[task.task_id]
+            task = task.model_copy(update={"status": transition_task_status(task.status, target)})
+        updated.append(task.model_dump(mode="json"))
+    return updated
 
 
 def _message(
@@ -96,29 +78,6 @@ def _message(
     ).model_dump(mode="json")
 
 
-def _event(
-    state: EnterpriseState,
-    event_type: str,
-    *,
-    task_id: str | None = None,
-    agent_id: str | None = None,
-    payload: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    return {
-        "event_id": str(uuid4()),
-        "sequence": len(state.get("workflow_events", [])) + 1,
-        "organization_id": state["organization_id"],
-        "project_id": state["project_id"],
-        "execution_id": state["execution_id"],
-        "task_id": task_id,
-        "agent_id": agent_id,
-        "type": event_type,
-        "occurred_at": datetime.now(UTC).isoformat(),
-        "schema_version": 1,
-        "payload": payload or {},
-    }
-
-
 def _execution_failure(
     state: EnterpriseState,
     *,
@@ -127,11 +86,21 @@ def _execution_failure(
     error_code: str,
     summary: str,
     attempts: int,
+    category: str = "PROVIDER",
+    retryable: bool = False,
 ) -> dict[str, Any]:
+    error_ctx = build_error_context(
+        code=error_code,
+        summary=summary,
+        category=category,
+        retryable=retryable,
+    )
+    updated_tasks = _transition_tasks(state, {task.task_id: TaskStatus.BLOCKED})
     return {
+        "tasks": updated_tasks,
         "workflow_status": "ESCALATED",
         "current_stage": "EXECUTION_ESCALATED",
-        "error_context": {"code": error_code, "summary": summary},
+        "error_context": error_ctx,
         "messages": [
             _message(
                 state,
@@ -139,7 +108,7 @@ def _execution_failure(
                 recipient="project_manager",
                 task_id=task.task_id,
                 message_type=AgentMessageType.BLOCKER,
-                content=f"Task execution is blocked: {summary}",
+                content=f"Task execution is blocked: {error_ctx['summary']}",
             ),
             _message(
                 state,
@@ -151,7 +120,7 @@ def _execution_failure(
             ),
         ],
         "workflow_events": [
-            _event(
+            build_workflow_event(
                 state,
                 "task.execution_escalated",
                 task_id=task.task_id,
@@ -166,7 +135,7 @@ def make_specialist_execution_node(
     agent_id: str,
     *,
     registry: AgentRegistry,
-    provider: SpecialistRuntimeProvider,
+    provider: SpecialistExecutionProvider,
 ):
     """Create a distinct specialist node bound to the registered role prompt."""
 
@@ -183,41 +152,57 @@ def make_specialist_execution_node(
                     f"not '{agent_id}'."
                 ),
                 attempts=0,
+                category="ROUTING",
             )
 
         specialist = registry.get(agent_id)
         budget = ExecutionBudget.model_validate(state["execution_budget"])
         calls_used = state.get("llm_calls_used", 0)
+        revision_number = state.get("current_task_revision_count", 0)
+        in_progress_tasks = _transition_tasks(state, {task.task_id: TaskStatus.IN_PROGRESS})
+        in_progress_state: EnterpriseState = {**state, "tasks": in_progress_tasks}
+
         task_context = build_task_scoped_context(
-            state,
+            in_progress_state,
             task,
-            revision_number=state.get("current_task_revision_count", 0),
+            revision_number=revision_number,
         )
         communication_rounds = dict(state.get("communication_rounds", {}))
         communication = AgentCommunicationCoordinator(communication_rounds)
         clarification_messages: list[dict[str, Any]] = []
-        if budget.max_debate_rounds_per_issue > 0:
-            for dependency in task_context["dependency_results"]:
-                exchange = communication.clarification_exchange(
-                    organization_id=UUID(state["organization_id"]),
-                    project_id=UUID(state["project_id"]),
-                    execution_id=UUID(state["execution_id"]),
-                    task_id=task.task_id,
-                    requester_agent_id=agent_id,
-                    responder_agent_id=dependency["agent_id"],
-                    issue_id=f"{task.task_id}:{dependency['task_id']}",
-                    question=(
-                        f"Please confirm the approved summary from '{dependency['task_id']}' "
-                        f"that is relevant to '{task.task_id}'."
-                    ),
-                    answer=(
-                        f"Approved dependency summary: {dependency['summary']} "
-                        "The complete approved result is present in task-scoped context."
-                    ),
-                    max_rounds=budget.max_debate_rounds_per_issue,
-                )
-                clarification_messages.extend(
-                    message.model_dump(mode="json") for message in exchange
+        if revision_number == 0 and budget.max_debate_rounds_per_issue > 0:
+            try:
+                for dependency in task_context["dependency_results"]:
+                    exchange = communication.clarification_exchange(
+                        organization_id=UUID(state["organization_id"]),
+                        project_id=UUID(state["project_id"]),
+                        execution_id=UUID(state["execution_id"]),
+                        task_id=task.task_id,
+                        requester_agent_id=agent_id,
+                        responder_agent_id=dependency["agent_id"],
+                        issue_id=f"{task.task_id}:{dependency['task_id']}",
+                        question=(
+                            f"Please confirm the approved summary from '{dependency['task_id']}' "
+                            f"that is relevant to '{task.task_id}'."
+                        ),
+                        answer=(
+                            f"Approved dependency summary: {dependency['summary']} "
+                            "The complete approved result is present in task-scoped context."
+                        ),
+                        max_rounds=budget.max_debate_rounds_per_issue,
+                    )
+                    clarification_messages.extend(
+                        message.model_dump(mode="json") for message in exchange
+                    )
+            except DebateRoundLimitError as exc:
+                return _execution_failure(
+                    in_progress_state,
+                    task=task,
+                    agent_id=agent_id,
+                    error_code="COMMUNICATION_ROUND_LIMIT_EXCEEDED",
+                    summary=str(exc),
+                    attempts=0,
+                    category="COMMUNICATION",
                 )
 
         async def execute_and_validate() -> AgentTaskResult:
@@ -226,11 +211,15 @@ def make_specialist_execution_node(
                 task=task,
                 context=task_context,
             )
-            return AgentTaskResult.model_validate(raw_result)
+            result = AgentTaskResult.model_validate(raw_result)
+            if result.task_id != task.task_id or result.agent_id != agent_id:
+                raise ValueError("Specialist result identity does not match the active task/agent")
+            return result
 
         try:
-            result, attempts = await _invoke_with_retry(
+            result, attempts = await invoke_with_retry(
                 execute_and_validate,
+                operation_name=f"Specialist execution ({agent_id})",
                 retries=budget.max_provider_retries,
                 timeout_seconds=budget.provider_timeout_seconds,
                 calls_used=calls_used,
@@ -239,16 +228,21 @@ def make_specialist_execution_node(
         except ProviderInvocationError as exc:
             return {
                 **_execution_failure(
-                    state,
+                    in_progress_state,
                     task=task,
                     agent_id=agent_id,
                     error_code="SPECIALIST_PROVIDER_FAILED",
                     summary=str(exc),
                     attempts=exc.attempts,
+                    retryable=not exc.budget_exhausted,
                 ),
                 "llm_calls_used": calls_used + exc.attempts,
             }
 
+        review_ready_tasks = _transition_tasks(
+            in_progress_state,
+            {task.task_id: TaskStatus.IN_REVIEW},
+        )
         messages = [
             *clarification_messages,
             _message(
@@ -293,6 +287,7 @@ def make_specialist_execution_node(
             ),
         ]
         return {
+            "tasks": review_ready_tasks,
             "current_task_result": result.model_dump(mode="json"),
             "current_stage": "QA_REVIEW",
             "workflow_status": "RUNNING",
@@ -300,12 +295,12 @@ def make_specialist_execution_node(
             "communication_rounds": communication_rounds,
             "messages": messages,
             "workflow_events": [
-                _event(
+                build_workflow_event(
                     state,
                     "agent.task_completed",
                     task_id=task.task_id,
                     agent_id=agent_id,
-                    payload={"result_status": result.status, "provider_attempts": attempts},
+                    payload={"result_status": result.status.value, "provider_attempts": attempts},
                 )
             ],
         }
@@ -316,7 +311,7 @@ def make_specialist_execution_node(
 def make_qa_review_node(
     *,
     registry: AgentRegistry,
-    provider: SpecialistRuntimeProvider,
+    provider: QAReviewProvider,
 ):
     async def qa_review_node(state: EnterpriseState) -> dict[str, Any]:
         task = _current_task(state)
@@ -338,8 +333,9 @@ def make_qa_review_node(
             return review
 
         try:
-            review, attempts = await _invoke_with_retry(
+            review, attempts = await invoke_with_retry(
                 review_and_validate,
+                operation_name="QA compliance review",
                 retries=budget.max_provider_retries,
                 timeout_seconds=budget.provider_timeout_seconds,
                 calls_used=calls_used,
@@ -354,6 +350,7 @@ def make_qa_review_node(
                     error_code="QA_PROVIDER_FAILED",
                     summary=str(exc),
                     attempts=exc.attempts,
+                    retryable=not exc.budget_exhausted,
                 ),
                 "llm_calls_used": calls_used + exc.attempts,
             }
@@ -387,7 +384,7 @@ def make_qa_review_node(
                 )
             ],
             "workflow_events": [
-                _event(
+                build_workflow_event(
                     state,
                     "qa.review_completed",
                     task_id=task.task_id,
@@ -405,6 +402,7 @@ def make_revision_request_node():
         task = _current_task(state)
         review = QAReview.model_validate(state["current_qa_review"])
         next_revision = state.get("current_task_revision_count", 0) + 1
+        updated_tasks = _transition_tasks(state, {task.task_id: TaskStatus.REVISION_REQUIRED})
         record = {
             "task_id": task.task_id,
             "revision_number": next_revision,
@@ -413,6 +411,7 @@ def make_revision_request_node():
             "review_summary": review.summary,
         }
         return {
+            "tasks": updated_tasks,
             "current_task_revision_count": next_revision,
             "current_task_result": None,
             "current_qa_review": None,
@@ -420,7 +419,7 @@ def make_revision_request_node():
             "workflow_status": "RUNNING",
             "revision_history": [record],
             "workflow_events": [
-                _event(
+                build_workflow_event(
                     state,
                     "task.revision_requested",
                     task_id=task.task_id,
@@ -437,33 +436,51 @@ def make_advance_task_node():
     async def advance_task_node(state: EnterpriseState) -> dict[str, Any]:
         task = _current_task(state)
         result = AgentTaskResult.model_validate(state["current_task_result"])
-        tasks = state.get("tasks", [])
+        tasks_with_completion = _transition_tasks(state, {task.task_id: TaskStatus.COMPLETED})
         next_index = state.get("current_task_index", 0) + 1
 
         update: dict[str, Any] = {
+            "tasks": tasks_with_completion,
             "task_results": [result.model_dump(mode="json")],
             "current_task_result": None,
             "current_qa_review": None,
             "workflow_status": "RUNNING",
         }
-        if next_index >= len(tasks):
+        if next_index >= len(tasks_with_completion):
             update.update(
                 {
                     "current_stage": "WORKFLOW_COMPLETED",
                     "workflow_status": "COMPLETED",
                     "workflow_events": [
-                        _event(
+                        build_workflow_event(
                             state,
                             "workflow.completed",
                             task_id=task.task_id,
-                            payload={"approved_task_count": len(tasks)},
+                            payload={"approved_task_count": len(tasks_with_completion)},
                         )
                     ],
                 }
             )
             return update
 
-        next_task = PlannedTask.model_validate(tasks[next_index])
+        completed_ids = {
+            item["task_id"]
+            for item in tasks_with_completion
+            if item.get("status") == TaskStatus.COMPLETED.value
+        }
+        next_task = PlannedTask.model_validate(tasks_with_completion[next_index])
+        if set(next_task.dependencies).issubset(completed_ids):
+            state_after_complete: EnterpriseState = {**state, "tasks": tasks_with_completion}
+            if next_task.status is TaskStatus.BACKLOG:
+                tasks_ready = _transition_tasks(
+                    state_after_complete, {next_task.task_id: TaskStatus.READY}
+                )
+                state_after_complete = {**state_after_complete, "tasks": tasks_ready}
+            tasks_assigned = _transition_tasks(
+                state_after_complete, {next_task.task_id: TaskStatus.ASSIGNED}
+            )
+            update["tasks"] = tasks_assigned
+
         next_agent_id = next_task.assigned_agent_id or "project_manager"
         update.update(
             {
@@ -485,7 +502,7 @@ def make_advance_task_node():
                     )
                 ],
                 "workflow_events": [
-                    _event(
+                    build_workflow_event(
                         state,
                         "task.approved",
                         task_id=task.task_id,
@@ -513,10 +530,31 @@ def make_escalation_node():
         )
         error_code = existing_error.get("code", "QA_ESCALATION")
         agent_id = review.reviewer_agent_id if review else "project_manager"
+        error_ctx = build_error_context(
+            code=error_code,
+            summary=reason,
+            category=existing_error.get("category", "QA" if review else "ORCHESTRATION"),
+            retryable=bool(existing_error.get("retryable", False)),
+        )
+
+        updated_tasks = state.get("tasks", [])
+        if task_id:
+            active = next(
+                (t for t in updated_tasks if t.get("task_id") == task_id),
+                None,
+            )
+            if active and active.get("status") not in {
+                TaskStatus.BLOCKED.value,
+                TaskStatus.COMPLETED.value,
+                TaskStatus.CANCELLED.value,
+            }:
+                updated_tasks = _transition_tasks(state, {task_id: TaskStatus.BLOCKED})
+
         return {
+            "tasks": updated_tasks,
             "workflow_status": "ESCALATED",
             "current_stage": "EXECUTION_ESCALATED",
-            "error_context": {"code": error_code, "summary": reason},
+            "error_context": error_ctx,
             "messages": (
                 [
                     _message(
@@ -525,20 +563,20 @@ def make_escalation_node():
                         recipient="project_manager",
                         task_id=task_id or "unknown_task",
                         message_type=AgentMessageType.ESCALATION,
-                        content=reason,
+                        content=error_ctx["summary"],
                     )
                 ]
                 if task_id
                 else []
             ),
             "workflow_events": [
-                _event(
+                build_workflow_event(
                     state,
                     "workflow.escalated",
                     task_id=task_id,
                     agent_id=agent_id,
                     payload={
-                        "reason": reason,
+                        "reason": error_ctx["summary"],
                         "revision_count": state.get("current_task_revision_count", 0),
                     },
                 )
